@@ -1,6 +1,6 @@
 #!/opt/bypass-router-web/venv/bin/python
 from __future__ import annotations
-import argparse, hashlib, ipaddress, json, os, re, shutil, socket, subprocess, sys, tempfile, time
+import argparse, base64, hashlib, ipaddress, json, os, re, shutil, socket, subprocess, sys, tempfile, time
 import urllib.parse, urllib.request
 from pathlib import Path
 import yaml
@@ -92,45 +92,143 @@ def get(entries,sid):
     if not x: raise ValueError('订阅不存在')
     return x
 
+def vless_proxy(uri):
+    u=urllib.parse.urlsplit(uri.strip())
+    if u.scheme.lower() != 'vless' or not u.username or not u.hostname or not u.port:
+        raise ValueError('无效 VLESS 节点')
+    q=urllib.parse.parse_qs(u.query, keep_blank_values=True)
+    first=lambda key, default='': q.get(key, [default])[0]
+    network=first('type', 'tcp')
+    if network not in {'tcp', 'ws', 'grpc', 'httpupgrade'}:
+        raise ValueError('不支持的 VLESS 传输类型')
+    security=first('security', 'none')
+    if security not in {'none', 'tls', 'reality'}:
+        raise ValueError('不支持的 VLESS 安全类型')
+    name=urllib.parse.unquote(u.fragment).strip() or f'vless-{u.hostname}'
+    proxy={'name':name[:128], 'type':'vless', 'server':u.hostname, 'port':u.port, 'uuid':urllib.parse.unquote(u.username), 'network':network}
+    if first('flow'): proxy['flow']=first('flow')
+    if security in {'tls', 'reality'}:
+        proxy['tls']=True
+        if first('sni'): proxy['servername']=first('sni')
+        if first('fp'): proxy['client-fingerprint']=first('fp')
+    if security == 'reality':
+        pbk=first('pbk')
+        if not pbk: raise ValueError('VLESS Reality 缺少 public key')
+        reality={'public-key':pbk}
+        if first('sid'): reality['short-id']=first('sid')
+        proxy['reality-opts']=reality
+    if network in {'ws', 'httpupgrade'}:
+        proxy['network']='ws'
+        ws={}
+        if network == 'httpupgrade': ws['v2ray-http-upgrade']=True
+        if first('path'): ws['path']=first('path')
+        if first('host'): ws['headers']={'Host':first('host')}
+        proxy['ws-opts']=ws
+    if network == 'grpc': proxy['grpc-opts']={'grpc-service-name':first('serviceName')}
+    return proxy
+
+def normalize(raw):
+    try:
+        data=yaml.safe_load(raw)
+        proxies=data.get('proxies') if isinstance(data, dict) else None
+        if isinstance(proxies, list) and proxies:
+            names=parse(raw)
+            return raw, names
+    except Exception:
+        pass
+    try:
+        compact=re.sub(rb'\s+', b'', raw)
+        decoded=base64.b64decode(compact + b'=' * (-len(compact) % 4), validate=True).decode('utf-8')
+    except Exception as exc:
+        raise ValueError('订阅未返回有效节点') from exc
+    proxies=[]
+    for line in decoded.splitlines():
+        line=line.strip()
+        if line.lower().startswith('vless://'): proxies.append(vless_proxy(line))
+    if not proxies: raise ValueError('订阅未返回有效节点')
+    names=[x['name'] for x in proxies]
+    if len(names) != len(set(names)): raise ValueError('节点名称重复')
+    return yaml.safe_dump({'proxies':proxies}, allow_unicode=True, sort_keys=False).encode(), names
+
 def download(e):
-    raw=preferred_order(fetch(e['url']));names=parse(raw);atomic(DATA/(e['id']+'.yaml'),raw);e['proxy_count']=len(names);e['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%S%z');e['last_error']='';return names
+    raw,names=normalize(fetch(e['url']));raw=preferred_order(raw);atomic(DATA/(e['id']+'.yaml'),raw);e['proxy_count']=len(names);e['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%S%z');e['last_error']='';return names
+
+def google_verified(attempts=3):
+    """Require repeated successful proxy probes before accepting a provider swap."""
+    for attempt in range(attempts):
+        r=subprocess.run(['curl','-4','-sS','-x','http://127.0.0.1:7890','--connect-timeout','6','--max-time','8','-o','/dev/null','-w','%{http_code}','https://www.google.com'],text=True,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+        if r.returncode == 0 and r.stdout.startswith(('2','3')):
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(1)
+    return False
+
+def reload_provider():
+    return subprocess.run(['curl','-fsS','--max-time','5','-X','PUT',
+                           'http://127.0.0.1:9090/providers/proxies/main'],
+                          timeout=6,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode == 0
 
 def activate(entries,e):
     f=DATA/(e['id']+'.yaml')
     if not f.exists(): download(e)
-    raw=preferred_order(f.read_bytes());parse(raw);BACKUPS.mkdir(parents=True,exist_ok=True);stamp=time.strftime('%Y%m%d-%H%M%S');b=BACKUPS/stamp;b.mkdir(mode=0o700)
+    raw=preferred_order(f.read_bytes());parse(raw);BACKUPS.mkdir(parents=True,exist_ok=True)
+    b=Path(tempfile.mkdtemp(prefix=time.strftime('%Y%m%d-%H%M%S')+'-',dir=BACKUPS));stamp=b.name
     if PROVIDER.exists():shutil.copy2(PROVIDER,b/'main.yaml')
-    old=next((x for x in entries if x.get('active')),None)
+    previous={p:p.read_bytes() if p.exists() else None for p in (LEGACY,STATE)}
     try:
-        atomic(PROVIDER,raw);r=subprocess.run(['curl','-fsS','-X','PUT','http://127.0.0.1:9090/providers/proxies/main'],timeout=15)
-        if r.returncode:raise RuntimeError('Mihomo加载失败')
-        time.sleep(2);r=subprocess.run(['curl','-4','-sS','-x','http://127.0.0.1:7890','--max-time','12','-o','/dev/null','-w','%{http_code}','https://www.google.com'],text=True,stdout=subprocess.PIPE)
-        if r.returncode or not r.stdout.startswith(('2','3')):raise RuntimeError('Google验证失败')
+        atomic(PROVIDER,raw)
+        if not reload_provider():raise RuntimeError('Mihomo加载失败')
+        time.sleep(2)
+        if not google_verified():raise RuntimeError('Google验证连续失败')
+        atomic(LEGACY,(e['url']+'\n').encode())
+        atomic(STATE,(json.dumps({'ok':True,'proxy_count':e['proxy_count'],'subscription_id':e['id'],'subscription_host':e['host']},ensure_ascii=False)+'\n').encode())
         for x in entries:x['active']=x['id']==e['id']
-        atomic(LEGACY,(e['url']+'\n').encode());STATE.write_text(json.dumps({'ok':True,'proxy_count':e['proxy_count'],'subscription_id':e['id'],'subscription_host':e['host']},ensure_ascii=False)+'\n');os.chmod(STATE,0o600)
     except Exception:
-        if (b/'main.yaml').exists():shutil.copy2(b/'main.yaml',PROVIDER);subprocess.run(['curl','-fsS','-X','PUT','http://127.0.0.1:9090/providers/proxies/main'],timeout=15)
+        for p,data in previous.items():
+            if data is None:p.unlink(missing_ok=True)
+            else:atomic(p,data)
+        if (b/'main.yaml').exists():
+            atomic(PROVIDER,(b/'main.yaml').read_bytes())
+            if not reload_provider():raise RuntimeError('Mihomo回滚加载失败') from None
+        else:PROVIDER.unlink(missing_ok=True)
         raise
     return stamp
+
+class RefreshError(RuntimeError):
+    pass
+
+def refresh(entries,e):
+    f=DATA/(e['id']+'.yaml');old=f.read_bytes() if f.exists() else None
+    previous=e.copy();stage='订阅下载或解析失败'
+    try:
+        download(e)
+        if e.get('active'):
+            stage='订阅启用验证失败，已尝试回滚'
+            activate(entries,e)
+    except Exception as exc:
+        if type(exc) is RuntimeError and str(exc)=='Mihomo回滚加载失败':stage='Mihomo回滚加载失败'
+        if old is None:f.unlink(missing_ok=True)
+        else:atomic(f,old)
+        e.clear();e.update(previous,last_error=stage)
+        raise RefreshError(stage) from None
 
 def main(a):
     es=load()
     if a.cmd=='list':return {'subscriptions':[public(x) for x in sorted(es,key=lambda z:z.get('order',0))]}
     if a.cmd=='add':
         if not a.name.strip():raise ValueError('名称不能为空')
-        u=safe_url(a.url);raw=preferred_order(fetch(a.url));names=parse(raw);sid=hashlib.sha256((a.url+str(time.time())).encode()).hexdigest()[:12]
+        u=safe_url(a.url);raw,names=normalize(fetch(a.url));raw=preferred_order(raw);sid=hashlib.sha256((a.url+str(time.time())).encode()).hexdigest()[:12]
         e={'id':sid,'name':a.name.strip()[:80],'url':a.url,'enabled':True,'active':False,'order':len(es),'host':u.hostname,'updated_at':time.strftime('%Y-%m-%dT%H:%M:%S%z'),'proxy_count':len(names),'last_error':''};atomic(DATA/(sid+'.yaml'),raw);es.append(e);save(es);return public(e)
     e=get(es,a.id) if hasattr(a,'id') else None
     if a.cmd=='update':
-        try:download(e)
-        except Exception as ex:e['last_error']=str(ex);save(es);raise
-        if e.get('active'):activate(es,e)
+        try:refresh(es,e)
+        except RefreshError:save(es);raise
         save(es);return public(e)
     if a.cmd=='activate':stamp=activate(es,e);save(es);r=public(e);r['backup']=stamp;return r
     if a.cmd=='edit':
         if a.name:e['name']=a.name.strip()[:80]
         if a.url:
-            u=safe_url(a.url);raw=preferred_order(fetch(a.url));names=parse(raw);e['url']=a.url;e['host']=u.hostname;e['proxy_count']=len(names);e['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%S%z');atomic(DATA/(e['id']+'.yaml'),raw)
+            u=safe_url(a.url);raw,names=normalize(fetch(a.url));raw=preferred_order(raw);e['url']=a.url;e['host']=u.hostname;e['proxy_count']=len(names);e['updated_at']=time.strftime('%Y-%m-%dT%H:%M:%S%z');atomic(DATA/(e['id']+'.yaml'),raw)
         if a.enabled is not None:e['enabled']=a.enabled=='true'
         save(es);return public(e)
     if a.cmd=='delete':
@@ -144,11 +242,17 @@ def main(a):
         result=[]
         for x in es:
             if not x.get('enabled'):continue
-            try:download(x);result.append({'id':x['id'],'ok':True,'proxy_count':x['proxy_count']})
-            except Exception as ex:x['last_error']=str(ex);result.append({'id':x['id'],'ok':False})
-        active=next((x for x in es if x.get('active')),None)
-        if active and (DATA/(active['id']+'.yaml')).exists():activate(es,active)
-        save(es);return {'results':result}
+            item={'id':x['id'],'ok':False}
+            try:
+                refresh(es,x)
+                item.update(ok=True,proxy_count=x['proxy_count'])
+            except RefreshError as exc:
+                item['error']=str(exc)
+            except Exception:
+                item['error']=x['last_error']='订阅更新失败'
+            result.append(item)
+        save(es)
+        return {'ok':all(x['ok'] for x in result),'results':result}
 
 ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='cmd',required=True)
 sp.add_parser('list');
@@ -158,5 +262,8 @@ q=sp.add_parser('add');q.add_argument('--name',required=True);q.add_argument('--
 q=sp.add_parser('edit');q.add_argument('--id',required=True);q.add_argument('--name');q.add_argument('--url');q.add_argument('--enabled',choices=['true','false'])
 q=sp.add_parser('move');q.add_argument('--id',required=True);q.add_argument('--delta',type=int,choices=[-1,1],required=True)
 sp.add_parser('update-all');a=ap.parse_args()
-try:print(json.dumps(main(a),ensure_ascii=False))
+try:
+    result=main(a)
+    print(json.dumps(result,ensure_ascii=False))
+    if result.get('ok') is False:sys.exit(1)
 except Exception as e:print(json.dumps({'ok':False,'error':str(e)},ensure_ascii=False));sys.exit(1)

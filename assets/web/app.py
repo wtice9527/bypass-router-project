@@ -356,6 +356,11 @@ def theme_css():
     return send_from_directory(APP_DIR / "static", "theme.css")
 
 
+@app.get("/debian-side-router-icon.png")
+def favicon():
+    return send_from_directory(APP_DIR / "static", "debian-side-router-icon.png")
+
+
 @app.get("/healthz")
 def healthz():
     return jsonify(ok=True)
@@ -624,7 +629,7 @@ def subscriptions_delete(sid):
 @require_auth
 def subscriptions_update(sid):
     if not require_csrf():return jsonify(error="invalid csrf token"),403
-    rc,data=registry_call(["update","--id",sid]);audit("subscription.update",rc==0,{"id":sid,"proxy_count":data.get("proxy_count")});return jsonify(data),(200 if rc==0 else 502)
+    rc,data=registry_call(["update","--id",sid],100);audit("subscription.update",rc==0,{"id":sid,"proxy_count":data.get("proxy_count")});return jsonify(data),(200 if rc==0 else 502)
 
 @app.post("/api/mihomo/subscriptions/<sid>/activate")
 @require_auth
