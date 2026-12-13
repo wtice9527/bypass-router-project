@@ -94,3 +94,124 @@ def test_failure_cleanup_stops_units_before_file_restore(monkeypatch):
     assert ["systemctl", "stop", "bypass-router-tproxy.service"] in calls
     assert ["systemctl", "stop", "bypass-router-input-guard.service"] in calls
     assert ["systemctl", "stop", "bypass-router-watchdog.timer"] in calls
+
+
+def test_invalid_backup_preserves_installation(tmp_path):
+    import pytest
+
+    prefix = tmp_path / "root"
+    args = (str(ROOT / "config.example.json"), str(make_secrets(tmp_path)), str(prefix), True)
+    apply(*args, "install")
+    apply(*args, "upgrade")
+    manifest = prefix / "var/lib/bypass-router-project/manifest.json"
+    backup = Path(json.loads(manifest.read_text())["backup"])
+    web = prefix / "opt/bypass-router-web/app.py"
+    web.write_text("local changes")
+
+    def snapshot():
+        return {p: p.read_bytes() for p in prefix.rglob("*") if p.is_file()}
+
+    def rejected(path=None):
+        before = snapshot()
+        with pytest.raises(SystemExit, match="回滚失败"):
+            rollback(str(prefix), path, True)
+        assert snapshot() == before
+
+    rejected(str(tmp_path / "absent"))
+    saved = backup / "rootfs/opt/bypass-router-web/app.py"
+    saved.write_text("corrupt")
+    rejected()
+    saved.unlink()
+    rejected()
+    index = backup / "files.json"
+    index.write_text("[]")
+    rejected()
+    index.unlink()
+    rejected()
+    backup.rename(tmp_path / "unavailable")
+    rejected()
+
+
+def test_first_install_rollback_removes_manifest(tmp_path, capsys):
+    prefix = tmp_path / "root"
+    apply(str(ROOT / "config.example.json"), str(make_secrets(tmp_path)), str(prefix), True, "install")
+    rollback(str(prefix), None, True)
+    capsys.readouterr()
+    status(str(prefix))
+    assert json.loads(capsys.readouterr().out) == {"installed": False}
+    assert not (prefix / "opt/bypass-router-web/app.py").exists()
+
+
+def test_custom_ports_reach_runtime_scripts(tmp_path):
+    from routerctl.cli import generate
+
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(dict(mihomo_controller_port=19090, mihomo_mixed_port=17890,
+                                      mihomo_redir_port=17892, mihomo_tproxy_port=17893, mosdns_port=15335)))
+    root = tmp_path / "root"
+    generate(str(config), str(root))
+    scripts = root / "usr/local/sbin"
+    for script in scripts.iterdir():
+        source = script.read_text()
+        if "python" in source.splitlines()[0]:
+            compile(source, str(script), "exec")
+            assert "127.0.0.1:17890" in source
+            assert "{{" not in source
+    for name in ("subscription_io.py", "mihomo-set-preferred"):
+        assert "127.0.0.1:19090/" in (scripts / name).read_text()
+    watchdog = (scripts / "bypass-router-watchdog").read_text()
+    assert all(port in watchdog for port in ("17892", "17893", "15335"))
+    env = (root / "etc/bypass-router-web/web.env").read_text()
+    assert "MIHOMO_MIXED_PORT=17890" in env
+    assert "MOSDNS_PORT=15335" in env
+
+
+def test_legacy_backup_restores_preexisting_files(tmp_path):
+    prefix = tmp_path / "root"
+    web = prefix / "opt/bypass-router-web/app.py"
+    web.parent.mkdir(parents=True)
+    web.write_text("original")
+    args = (str(ROOT / "config.example.json"), str(make_secrets(tmp_path)), str(prefix), True)
+    apply(*args, "install")
+    manifest = prefix / "var/lib/bypass-router-project/manifest.json"
+    initial = manifest.read_bytes()
+    apply(*args, "upgrade")
+    web.write_text("changed")
+
+    for expected in (initial, None):
+        backup = Path(json.loads(manifest.read_text())["backup"])
+        index = backup / "files.json"
+        index.write_text(json.dumps(list(json.loads(index.read_text())["sha256"])))
+        rollback(str(prefix), None, True)
+        if expected is not None:
+            assert manifest.read_bytes() == expected
+            assert web.read_bytes() == (ROOT / "assets/web/app.py").read_bytes()
+        else:
+            assert not manifest.exists()
+            assert web.read_text() == "original"
+
+
+def test_upgrade_preserves_dynamic_files_and_checks_permissions(tmp_path, capsys):
+    from routerctl.cli import PROVIDER, PROVIDER_URL
+
+    prefix = tmp_path / "root"
+    args = (str(ROOT / "config.example.json"), str(make_secrets(tmp_path)), str(prefix), True)
+    apply(*args, "install")
+    provider = prefix / PROVIDER
+    url = prefix / PROVIDER_URL
+    provider.write_text("proxies: [demo]")
+    url.write_text("https://example.org/changed")
+    password = prefix / "etc/bypass-router-web/password.hash"
+    password.write_text("updated")
+    capsys.readouterr()
+    status(str(prefix))
+    assert json.loads(capsys.readouterr().out)["drift"] == []
+    apply(*args, "upgrade")
+    assert provider.read_text() == "proxies: [demo]"
+    assert url.read_text() == "https://example.org/changed"
+    assert password.read_text() == "updated"
+    provider.chmod(0o644)
+    url.unlink()
+    capsys.readouterr()
+    status(str(prefix))
+    assert set(json.loads(capsys.readouterr().out)["drift"]) == {str(PROVIDER), str(PROVIDER_URL)}

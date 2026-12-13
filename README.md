@@ -164,6 +164,10 @@ TMP=$(mktemp -d)
 sudo .venv/bin/routerctl install -c config.json -s secrets.json --yes
 ```
 
+重复运行 `generate` 时，工具会核对输出目录中的 `.routerctl-output.json`。旧版目录没有清单，或目录内有手工修改时，请保留原目录，使用 `-o` 指定新的空目录。
+
+`upgrade` 默认保留已有的非空节点文件、订阅地址和 Web 密码哈希。需要更换订阅或密码时请使用控制台。`status` 对这些动态文件及认证版本检查文件类型和权限，其他受管文件还会核对内容摘要。手动部署前请安装 `bind9-dnsutils` 和 `python3-yaml`，交互安装器会自动安装。
+
 ## 配置与秘密
 
 - `config.json`：网络、端口、DNS、策略路由、Watchdog 等非秘密参数；

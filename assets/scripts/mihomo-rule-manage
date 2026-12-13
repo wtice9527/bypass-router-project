@@ -21,7 +21,7 @@ def restore_datapath():
         ['nft','list','table','inet','bypass_router'],
         ['sh','-c',"ip -4 rule show priority 100 | grep -q 'fwmark 0x1/0x1 lookup 100'"],
         ['sh','-c',"ip -4 route show table 100 | grep -q '^local default dev lo'"],
-        ['sh','-c',"ss -H -lnt | grep -q ':7892 ' && ss -H -lnu | grep -q ':7893 '"],
+        ['sh','-c',"ss -H -lnt | grep -q ':{{MIHOMO_REDIR_PORT}} ' && ss -H -lnu | grep -q ':{{MIHOMO_TPROXY_PORT}} '"],
     ]
     if not all(subprocess.run(x,timeout=10).returncode==0 for x in checks):
         raise RuntimeError('Mihomo/TProxy 数据路径恢复验证失败')
@@ -88,7 +88,7 @@ def apply(state):
         atomic(CONFIG,raw)
         state['applied']=enabled;save_state(state)
         restore_datapath()
-        test=subprocess.run(['curl','-4','-sS','-x','http://127.0.0.1:7890','--max-time','12','-o','/dev/null','-w','%{http_code}','https://www.google.com'],stdout=subprocess.PIPE,text=True,timeout=15)
+        test=subprocess.run(['curl','-4','-sS','-x','http://127.0.0.1:{{MIHOMO_MIXED_PORT}}','--max-time','12','-o','/dev/null','-w','%{http_code}','https://www.google.com'],stdout=subprocess.PIPE,text=True,timeout=15)
         if test.returncode or not test.stdout.startswith(('2','3')): raise RuntimeError('Google验证失败')
     except Exception:
         shutil.copy2(b/'config.yaml',CONFIG)

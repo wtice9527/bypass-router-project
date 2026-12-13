@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,12 +15,16 @@ from pathlib import Path
 
 from werkzeug.security import generate_password_hash
 
-from .config import load, load_secrets, public, render_tree
+from .config import load, load_secrets, public, render, render_tree
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_STATE = Path("/var/lib/bypass-router-project")
 MANIFEST = RUNTIME_STATE / "manifest.json"
 BACKUPS = RUNTIME_STATE / "backups"
+PROVIDER = Path("var/lib/mihomo/providers/main.yaml")
+PROVIDER_URL = Path("etc/bypass-router/mihomo/secrets/provider-url")
+DYNAMIC_FILES = {PROVIDER, PROVIDER_URL, Path("etc/bypass-router-web/password.hash"),
+                 Path("etc/bypass-router-web/auth-generation")}
 UNITS = [
     "mihomo.service", "mosdns.service", "adguardhome.service",
     "bypass-router-input-guard.service", "bypass-router-tproxy.service",
@@ -29,10 +34,15 @@ UNITS = [
 
 
 def run(cmd: list[str], check: bool = True, timeout: int = 120) -> subprocess.CompletedProcess[str]:
-    result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, timeout=timeout)
+    sensitive = any(arg.split("=", 1)[0] in {"--url", "--token", "--password"} for arg in cmd)
+    try:
+        result = subprocess.run(cmd, text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"命令超时：{cmd[0]}") from None
     if check and result.returncode:
-        raise RuntimeError(f"命令失败 ({result.returncode}): {' '.join(cmd)}\n{result.stdout[-2000:]}")
+        detail = cmd[0] if sensitive else " ".join(cmd) + "\n" + result.stdout[-2000:]
+        raise RuntimeError(f"命令失败 ({result.returncode}): {detail}")
     return result
 
 
@@ -78,13 +88,15 @@ def prepare_stage(config_path: str, secrets_path: str | None, require_secrets: b
         directory.mkdir(parents=True, exist_ok=True)
 
     web = stage / "rootfs/opt/bypass-router-web"
-    shutil.copytree(ROOT / "assets/web", web)
+    shutil.copytree(ROOT / "assets/web", web, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     scripts = stage / "rootfs/usr/local/sbin"
     scripts.mkdir(parents=True, exist_ok=True)
     for src in (ROOT / "assets/scripts").iterdir():
         if src.is_file():
             name = "bypass-router-watchdog" if src.name == "bypass-router-watchdog.py" else src.name
-            copy_file(src, scripts / name, 0o700)
+            dst = scripts / name
+            dst.write_text(render(src.read_text(), config))
+            dst.chmod(0o700)
 
     for src in (ROOT / "assets/mosdns-geodata").glob("*.txt"):
         copy_file(src, stage / "rendered/mosdns/geodata" / src.name, 0o644)
@@ -176,19 +188,47 @@ def validate_stage(config_path: str, secrets_path: str | None = None) -> None:
         td.cleanup()
 
 
+OUTPUT_INDEX = ".routerctl-output.json"
+
+
+def output_inventory(root: Path) -> dict:
+    inventory = {}
+    for path in root.rglob("*"):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError(f"输出目录含特殊文件：{path}")
+        if path != root / OUTPUT_INDEX:
+            inventory[str(path.relative_to(root))] = None if path.is_dir() else sha256(path)
+    return inventory
+
+
 def generate(config_path: str, out: str) -> None:
+    target = Path(os.path.abspath(out))
+    if target.is_symlink() or Path.cwd().is_relative_to(target.resolve()):
+        raise ValueError("不能覆盖符号链接、当前目录或其父目录")
+    target.parent.mkdir(parents=True, exist_ok=True)
     config, _, td, stage = prepare_stage(config_path, None, False)
-    try:
-        target = Path(out)
-        if target.exists():
-            shutil.rmtree(target)
-        target.mkdir(parents=True)
+    with td, tempfile.TemporaryDirectory(dir=target.parent) as scratch:
+        fresh = Path(scratch) / "rootfs"
         for src, rel, mode in stage_mapping(stage):
-            copy_file(src, target / rel, mode)
-        (target / "effective-config.json").write_text(json.dumps(public(config), ensure_ascii=False, indent=2) + "\n")
-        print(f"已生成脱敏 rootfs：{target}")
-    finally:
-        td.cleanup()
+            copy_file(src, fresh / rel, mode)
+        (fresh / "effective-config.json").write_text(json.dumps(public(config), ensure_ascii=False, indent=2) + "\n")
+        (fresh / OUTPUT_INDEX).write_text(json.dumps(output_inventory(fresh)))
+        previous = Path(scratch) / "previous"
+        if target.exists():
+            index = target / OUTPUT_INDEX
+            if any(target.iterdir()) and (
+                index.is_symlink() or not index.is_file()
+                or output_inventory(target) != json.loads(index.read_text())
+            ):
+                raise ValueError("输出目录未受管理或内容有变更，请指定空目录")
+            target.rename(previous)
+        try:
+            fresh.rename(target)
+        except OSError:
+            if previous.exists():
+                previous.rename(target)
+            raise
+    print(f"已生成脱敏 rootfs：{target}")
 
 
 def prefix_path(prefix: Path, rel: Path) -> Path:
@@ -206,14 +246,15 @@ def backup_existing(prefix: Path, rels: list[Path], version: str) -> Path:
     manifest_rel = MANIFEST.relative_to("/")
     if prefix_path(prefix, manifest_rel).exists():
         rels = list(rels) + [manifest_rel]
-    meta = []
+    checksums = {}
     for rel in sorted(set(rels)):
         src = prefix_path(prefix, rel)
         if not src.exists() or not src.is_file():
             continue
         dst = backup / "rootfs" / rel
         copy_file(src, dst, src.stat().st_mode & 0o777)
-        meta.append(str(rel))
+        checksums[str(rel)] = sha256(dst)
+    meta = {"sha256": checksums, "installed": str(manifest_rel) in checksums}
     (backup / "files.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n")
     if prefix == Path("/"):
         states = {u: run(["systemctl", "is-enabled", u], False).stdout.strip() for u in UNITS}
@@ -257,14 +298,27 @@ def apply(config_path: str, secrets_path: str, prefix: str, yes: bool, action: s
     if not yes:
         raise SystemExit(f"{action} 会写入目标系统，请增加 --yes")
     target_prefix = Path(prefix).resolve()
+    if target_prefix == Path("/"):
+        if not shutil.which("dig"):
+            raise RuntimeError("缺少 dig，请安装 bind9-dnsutils")
+        if run(["/usr/bin/python3", "-c", "import yaml"], check=False).returncode:
+            raise RuntimeError("系统 Python 缺少 PyYAML，请安装 python3-yaml")
     config, _, td, stage = prepare_stage(config_path, secrets_path, True)
     version = (ROOT / "VERSION").read_text().strip()
     mapping = stage_mapping(stage)
     directories = stage_directories(stage)
     old = current_manifest(target_prefix)
     old_rels = [Path(x["path"]) for x in old.get("files", [])]
-    new_rels = [rel for _, rel, _ in mapping]
-    backup = backup_existing(target_prefix, old_rels + new_rels, old.get("version", "unmanaged"))
+    preserve = set()
+    if action == "upgrade":
+        for rel in DYNAMIC_FILES:
+            path = target_prefix / rel
+            if path.is_symlink():
+                raise ValueError(f"运行文件不能为符号链接：{rel}")
+            if path.is_file() and path.stat().st_size:
+                preserve.add(rel)
+    new_rels = {rel for _, rel, _ in mapping}
+    backup = backup_existing(target_prefix, old_rels + list(new_rels), old.get("version", "unmanaged"))
     installed: list[dict] = []
     try:
         for rel, mode in directories:
@@ -273,14 +327,13 @@ def apply(config_path: str, secrets_path: str, prefix: str, yes: bool, action: s
             os.chmod(directory, mode)
         for src, rel, mode in mapping:
             dst = prefix_path(target_prefix, rel)
-            copy_file(src, dst, mode)
+            if rel in preserve:
+                dst.chmod(mode)
+            else:
+                copy_file(src, dst, mode)
             installed.append({"path": str(rel), "sha256": sha256(dst), "mode": oct(mode)})
-        remove_files(target_prefix, [rel for rel in old_rels if rel not in set(new_rels)])
+        remove_files(target_prefix, [rel for rel in old_rels if rel not in new_rels])
         if target_prefix == Path("/"):
-            env = {
-                "DEBIAN_FRONTEND": "noninteractive",
-                "PIP_DISABLE_PIP_VERSION_CHECK": "1",
-            }
             venv = Path("/opt/bypass-router-web/venv")
             if not venv.exists():
                 run([sys.executable, "-m", "venv", str(venv)])
@@ -292,44 +345,93 @@ def apply(config_path: str, secrets_path: str, prefix: str, yes: bool, action: s
             for unit in ["mihomo", "mosdns", "adguardhome", "bypass-router-input-guard", "bypass-router-tproxy", "bypass-router-web"]:
                 run(["systemctl", "restart", unit])
             run(["systemctl", "start", "bypass-router-watchdog.timer", "bypass-router-provider-update.timer"], False)
-            subscription = json.loads(Path(secrets_path).read_text())["subscription_url"]
-            preview = run(["/usr/local/sbin/mihomo-subscription-manage", "preview", "--url", subscription])
-            token = json.loads(preview.stdout).get("token")
-            if not token:
-                raise RuntimeError("订阅预检未返回确认令牌")
-            run(["/usr/local/sbin/mihomo-subscription-manage", "apply", "--token", token], timeout=120)
+            if PROVIDER not in preserve:
+                subscription = (target_prefix / PROVIDER_URL).read_text().strip()
+                preview = run(["/usr/local/sbin/mihomo-subscription-manage", "preview", "--url", subscription])
+                token = json.loads(preview.stdout).get("token")
+                if not token:
+                    raise RuntimeError("订阅预检未返回确认令牌")
+                run(["/usr/local/sbin/mihomo-subscription-manage", "apply", "--token", token], timeout=120)
         write_manifest(target_prefix, version, installed, backup)
         print(f"{action}完成；版本 {version}；备份 {backup}")
     except Exception:
         stop_managed_services(target_prefix)
-        remove_files(target_prefix, [Path(x["path"]) for x in installed])
-        restore_backup(target_prefix, backup)
+        restore_backup(target_prefix, backup, installed)
         raise
     finally:
         td.cleanup()
 
 
-def restore_backup(prefix: Path, backup: Path) -> None:
-    backed = set(json.loads((backup / "files.json").read_text())) if (backup / "files.json").exists() else set()
-    current = current_manifest(prefix)
-    for entry in current.get("files", []):
-        if entry["path"] not in backed:
-            prefix_path(prefix, Path(entry["path"])).unlink(missing_ok=True)
+def restore_backup(prefix: Path, backup: Path, partial: list[dict] | None = None) -> None:
+    index = backup / "files.json"
     rootfs = backup / "rootfs"
-    if rootfs.exists():
-        for src in rootfs.rglob("*"):
-            if src.is_file():
-                copy_file(src, prefix_path(prefix, src.relative_to(rootfs)), src.stat().st_mode & 0o777)
+    manifest = MANIFEST.relative_to("/")
+    if not index.is_file():
+        raise ValueError(f"备份缺少文件清单：{backup}")
+    meta = json.loads(index.read_text())
+    if isinstance(meta, list):  # Legacy backups have no content hashes.
+        names = meta
+        checksums = None
+    elif isinstance(meta, dict) and isinstance(meta.get("sha256"), dict):
+        checksums = meta["sha256"]
+        names = list(checksums)
+        if meta.get("installed") is not (str(manifest) in names):
+            raise ValueError("备份安装状态与文件清单不一致")
+    else:
+        raise ValueError("备份清单格式错误")
+
+    if not all(isinstance(name, str) for name in names):
+        raise ValueError("备份文件名格式错误")
+    backed = set(names)
+    if len(backed) != len(names) or rootfs.is_symlink():
+        raise ValueError("备份目录或清单无效")
+    if str(manifest) not in backed and not re.fullmatch(
+        r"\d{8}-\d{6}-unmanaged(?:-\d+)?", backup.name
+    ):
+        raise ValueError("备份缺少安装 manifest")
+    actual = set()
+    for src in rootfs.rglob("*"):
+        if src.is_symlink():
+            raise ValueError("备份包含符号链接")
+        if src.is_file():
+            actual.add(str(src.relative_to(rootfs)))
+    if actual != backed:
+        raise ValueError("备份文件与清单不一致")
+    for name in names:
+        digest = sha256(rootfs / name)
+        if checksums is not None and digest != checksums[name]:
+            raise ValueError(f"备份文件校验失败：{name}")
+    if str(manifest) in backed:
+        previous = json.loads((rootfs / manifest).read_text())
+        if not isinstance(previous, dict) or not isinstance(previous.get("files"), list):
+            raise ValueError("备份 manifest 无效")
+    states = None
     if prefix == Path("/"):
+        states = json.loads((backup / "units.json").read_text())
+        if not isinstance(states, dict) or not all(isinstance(v, str) for v in states.values()):
+            raise ValueError("备份服务状态无效")
+
+    current = current_manifest(prefix)
+    managed = current.get("files", []) + (partial or [])
+    for entry in managed:
+        rel = Path(entry["path"])
+        if rel.is_absolute() or ".." in rel.parts or not rel.parts:
+            raise ValueError("安装 manifest 包含无效路径")
+    for name in names:
+        src = rootfs / name
+        copy_file(src, prefix / name, src.stat().st_mode & 0o777)
+    for entry in managed:
+        if entry["path"] not in backed:
+            (prefix / entry["path"]).unlink(missing_ok=True)
+    if str(manifest) not in backed:
+        (prefix / manifest).unlink(missing_ok=True)
+    if states is not None:
         run(["systemctl", "daemon-reload"], False)
-        units_file = backup / "units.json"
-        if units_file.exists():
-            states = json.loads(units_file.read_text())
-            for unit, state in states.items():
-                if state in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias"}:
-                    run(["systemctl", "enable", unit], False)
-                else:
-                    run(["systemctl", "disable", unit], False)
+        for unit, state in states.items():
+            if state in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias"}:
+                run(["systemctl", "enable", unit], False)
+            else:
+                run(["systemctl", "disable", unit], False)
         for unit in ["mihomo", "mosdns", "adguardhome", "bypass-router-input-guard", "bypass-router-tproxy", "bypass-router-web"]:
             run(["systemctl", "restart", unit], False)
 
@@ -342,14 +444,17 @@ def rollback(prefix: str, backup: str | None, yes: bool) -> None:
         selected = Path(backup)
     else:
         manifest_backup = current_manifest(target).get("backup")
-        if manifest_backup and Path(manifest_backup).exists():
+        if manifest_backup:
             selected = Path(manifest_backup)
         else:
             candidates = sorted(prefix_path(target, BACKUPS.relative_to("/")).glob("*"), key=lambda p: p.stat().st_mtime)
             if not candidates:
                 raise SystemExit("没有可用备份")
             selected = candidates[-1]
-    restore_backup(target, selected)
+    try:
+        restore_backup(target, selected)
+    except (ValueError, OSError) as exc:
+        raise SystemExit(f"回滚失败：{exc}") from exc
     print("已从备份恢复：", selected)
 
 
@@ -379,7 +484,9 @@ def status(prefix: str) -> None:
     drift = []
     for entry in manifest.get("files", []):
         path = prefix_path(target, Path(entry["path"]))
-        if not path.exists() or sha256(path) != entry["sha256"]:
+        if (not path.is_file() or path.is_symlink()
+                or oct(path.stat().st_mode & 0o777) != entry["mode"]
+                or (Path(entry["path"]) not in DYNAMIC_FILES and sha256(path) != entry["sha256"])):
             drift.append(entry["path"])
     data = {"installed": True, "version": manifest.get("version"), "drift": drift}
     if target == Path("/"):

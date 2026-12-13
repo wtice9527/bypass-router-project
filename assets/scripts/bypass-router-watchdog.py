@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """Self-healing watchdog for the local Debian bypass router.
 
 Healthy runs are silent.  A message is printed only when a repair was made or
@@ -29,7 +29,10 @@ def run(argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
         return subprocess.run(argv, text=True, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
-        return subprocess.CompletedProcess(argv, 124, (exc.stdout or "") + " timeout")
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode(errors="replace")
+        return subprocess.CompletedProcess(argv, 124, output + " timeout")
     except Exception as exc:
         return subprocess.CompletedProcess(argv, 125, str(exc))
 
@@ -82,7 +85,7 @@ def dns_empty_aaaa(name: str) -> bool:
 
 
 def google_proxy() -> bool:
-    return ok(["curl", "-4", "-x", "http://127.0.0.1:7890", "-sS",
+    return ok(["curl", "-4", "-x", "http://127.0.0.1:{{MIHOMO_MIXED_PORT}}", "-sS",
                "--max-time", "10", "-o", "/dev/null", "https://www.google.com"], 13)
 
 
@@ -96,7 +99,7 @@ def privacy_dns_config() -> bool:
         if not upstreams or not all(str(u.get("addr", "")).startswith(("https://", "tls://")) for u in upstreams):
             return False
         ag = yaml.safe_load(Path("/etc/bypass-router/adguardhome/AdGuardHome.yaml").read_text())["dns"]
-        return ag.get("upstream_dns") == ["127.0.0.1:5335"] and not ag.get("fallback_dns")
+        return ag.get("upstream_dns") == ["127.0.0.1:{{MOSDNS_PORT}}"] and not ag.get("fallback_dns")
     except Exception:
         return False
 
@@ -121,8 +124,8 @@ def tproxy_healthy() -> bool:
         ["nft", "list", "table", "inet", "bypass_router"],
         ["sh", "-c", "ip -4 rule show priority 100 | grep -q 'fwmark 0x1/0x1 lookup 100'"],
         ["sh", "-c", "ip -4 route show table 100 | grep -q '^local default dev lo'"],
-        ["sh", "-c", "ss -H -lnt | grep -qE '(^|[[:space:]])([^[:space:]]*:)?7892([[:space:]]|$)'"],
-        ["sh", "-c", "ss -H -lnu | grep -qE '(^|[[:space:]])([^[:space:]]*:)?7893([[:space:]]|$)'"],
+        ["sh", "-c", "ss -H -lnt | grep -qE '(^|[[:space:]])([^[:space:]]*:)?{{MIHOMO_REDIR_PORT}}([[:space:]]|$)'"],
+        ["sh", "-c", "ss -H -lnu | grep -qE '(^|[[:space:]])([^[:space:]]*:)?{{MIHOMO_TPROXY_PORT}}([[:space:]]|$)'"],
     ]
     return all(ok(x, 5) for x in checks)
 

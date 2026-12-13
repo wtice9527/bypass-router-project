@@ -14,7 +14,7 @@ table inet bypass_router_guard {
     iifname "{{INTERFACE}}" ip saddr {{LAN_CIDR}} meta l4proto { tcp, udp } th dport 53 accept
     iifname "{{INTERFACE}}" ip saddr {{LAN_CIDR}} tcp dport { {{SSH_PORT}}, {{WEB_PORT}} } accept
     iifname "{{INTERFACE}}" meta l4proto { tcp, udp } th dport { {{MIHOMO_DNS_PORT}}, {{MIHOMO_MIXED_PORT}}, {{MIHOMO_REDIR_PORT}}, {{MIHOMO_TPROXY_PORT}} } reject
-    iifname "{{INTERFACE}}" tcp dport 9090 reject
+    iifname "{{INTERFACE}}" tcp dport {{MIHOMO_CONTROLLER_PORT}} reject
   }
   chain forward {
     type filter hook forward priority filter; policy drop;

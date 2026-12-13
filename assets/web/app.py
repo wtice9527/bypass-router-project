@@ -14,6 +14,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import wraps
 from pathlib import Path
@@ -42,6 +43,9 @@ ALLOWED_ACTIONS = {
 MANAGED_SERVICES = set(SERVICES + ["bypass-router-web"])
 SERVICE_VERBS = {"start", "stop", "restart"}
 MIHOMO_API = os.environ.get("MIHOMO_API", "http://127.0.0.1:9090")
+MIXED_ADDR = "127.0.0.1:" + os.environ.get("MIHOMO_MIXED_PORT", "7890")
+MOSDNS_ADDR = "127.0.0.1:" + os.environ.get("MOSDNS_PORT", "5335")
+REDIR_PORT = int(os.environ.get("MIHOMO_REDIR_PORT", "7892"))
 ADGUARD_API = os.environ.get("ADGUARD_API", "http://127.0.0.1:3000")
 AUDIT_LOG = Path(os.environ.get("BYPASS_ROUTER_AUDIT_LOG", "/var/log/bypass-router/web-audit.jsonl"))
 SAFE_SERVICE_VERBS = {"mihomo":{"restart"},"mosdns":{"restart"},"adguardhome":{"restart"},"bypass-router-tproxy":{"start","stop","restart"}}
@@ -141,7 +145,7 @@ def audit(event: str, ok: bool, details: dict | None = None):
 
 def provider_status() -> dict:
     code,data=json_http(MIHOMO_API+"/providers/proxies",timeout=8); p=data.get("providers",{}).get("main",{}) if code==200 else {}
-    _,timer=run(["systemctl","show","mihomo-provider-update.timer","-p","ActiveState","-p","LastTriggerUSec","-p","UnitFileState"],6)
+    _,timer=run(["systemctl","show","bypass-router-provider-update.timer","-p","ActiveState","-p","LastTriggerUSec","-p","UnitFileState"],6)
     vals=dict(line.split("=",1) for line in timer.splitlines() if "=" in line)
     return {"available":bool(p),"type":p.get("vehicleType"),"proxy_count":len(p.get("proxies",[])),"updated_at":p.get("updatedAt"),"timer_active":vals.get("ActiveState")=="active","timer_enabled":vals.get("UnitFileState")=="enabled","last_trigger":vals.get("LastTriggerUSec")}
 
@@ -175,7 +179,7 @@ def dig(name: str, qtype: str = "A") -> list[str]:
 
 
 def google_ok() -> tuple[bool, str]:
-    rc, out = run(["curl", "-4", "-x", "http://127.0.0.1:7890", "-sS",
+    rc, out = run(["curl", "-4", "-x", "http://" + MIXED_ADDR, "-sS",
                    "--max-time", "8", "-o", "/dev/null", "-w", "%{http_code}",
                    "https://www.google.com"], 11)
     return rc == 0 and out.startswith(("2", "3")), out
@@ -194,13 +198,13 @@ def privacy_config() -> tuple[bool, dict]:
         str(u.get("addr", "")).startswith(("https://dns.alidns.com/", "https://doh.pub/"))
         for u in upstreams
     )
-    global_proxy = any((p.get("args") or {}).get("socks5") == "127.0.0.1:7890" for p in forwards)
+    global_proxy = any((p.get("args") or {}).get("socks5") == MIXED_ADDR for p in forwards)
     dns = yaml.safe_load(Path("/etc/bypass-router/adguardhome/AdGuardHome.yaml").read_text())["dns"]
     adguard_upstreams = dns.get("upstream_dns") or []
     no_fallback = not (dns.get("fallback_dns") or [])
     # AdGuard may repopulate default bootstrap addresses after restart. They
     # are not used when every upstream is a literal loopback address.
-    bootstrap_not_needed = adguard_upstreams == ["127.0.0.1:5335"]
+    bootstrap_not_needed = adguard_upstreams == [MOSDNS_ADDR]
     data = {
         "encrypted_upstreams": encrypted,
         "domestic_encrypted": domestic_encrypted,
@@ -215,7 +219,7 @@ def tproxy_state() -> dict:
     rc1, nft = run(["nft", "list", "table", "inet", "bypass_router"], 5)
     rc2, rule = run(["ip", "-4", "rule", "show", "priority", "100"], 5)
     rc3, route = run(["ip", "-4", "route", "show", "table", "100"], 5)
-    tcp = re.search(r"counter packets (\d+) bytes (\d+) redirect to :7892", nft)
+    tcp = re.search(rf"counter packets (\d+) bytes (\d+) redirect to :{REDIR_PORT}\b", nft)
     udp = re.search(r"counter packets (\d+) bytes (\d+) accept", nft)
     return {
         "healthy": rc1 == rc2 == rc3 == 0 and "fwmark 0x1/0x1" in rule and "local default dev lo" in route,
@@ -420,32 +424,56 @@ def change_password():
     return jsonify(ok=True, relogin=True)
 
 
+_status_lock = threading.Lock()
+_status_cache = None
+_status_expires = 0.0
+
+
+def collect_status():
+    # Bound the work per Gunicorn worker even when several browsers poll at once.
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        google = pool.submit(google_ok)
+        services = {name: pool.submit(service_state, name) for name in SERVICES}
+        dns = {
+            "baidu_a": pool.submit(dig, "baidu.com", "A"),
+            "domestic_aaaa": pool.submit(dig, "www.gov.cn", "AAAA"),
+            "google_a": pool.submit(dig, "google.com", "A"),
+            "google_aaaa": pool.submit(dig, "google.com", "AAAA"),
+        }
+        checks = {key: pool.submit(fn) for key, fn in (
+            ("adguard", adguard_summary), ("provider", provider_status),
+            ("connections", connections_summary), ("tproxy", tproxy_state),
+        )}
+        p_ok, p_details = privacy_config()
+        g_ok, g_code = google.result()
+        return {
+            "services": {name: task.result() for name, task in services.items()},
+            "dns": {
+                "privacy_healthy": p_ok,
+                "privacy": p_details,
+                "baidu_a": dns["baidu_a"].result()[:4],
+                "domestic_aaaa": dns["domestic_aaaa"].result()[-4:],
+                "google_a": dns["google_a"].result()[:6],
+                "google_aaaa_empty": not dns["google_aaaa"].result(),
+                "path": "AdGuard → MosDNS → 国内域名：AliDNS/DNSPod DoH；全球域名：Mihomo 代理 → Cloudflare/Google DoH",
+            },
+            "google": {"healthy": g_ok, "http_code": g_code},
+            **{key: task.result() for key, task in checks.items()},
+            "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "system": system_metrics(),
+            "watchdog": load_watchdog(),
+        }
+
+
 @app.get("/api/status")
 @require_auth
 def status():
-    g_ok, g_code = google_ok()
-    p_ok, p_details = privacy_config()
-    data = {
-        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
-        "services": {name: service_state(name) for name in SERVICES},
-        "dns": {
-            "privacy_healthy": p_ok,
-            "privacy": p_details,
-            "baidu_a": dig("baidu.com", "A")[:4],
-            "domestic_aaaa": dig("www.gov.cn", "AAAA")[-4:],
-            "google_a": dig("google.com", "A")[:6],
-            "google_aaaa_empty": len(dig("google.com", "AAAA")) == 0,
-            "path": "AdGuard → MosDNS → 国内域名：AliDNS/DNSPod DoH；全球域名：Mihomo 代理 → Cloudflare/Google DoH",
-        },
-        "google": {"healthy": g_ok, "http_code": g_code},
-        "tproxy": tproxy_state(),
-        "system": system_metrics(),
-        "watchdog": load_watchdog(),
-        "adguard": adguard_summary(),
-        "provider": provider_status(),
-        "connections": connections_summary(),
-    }
-    return jsonify(data)
+    global _status_cache, _status_expires
+    with _status_lock:
+        if _status_cache is None or time.monotonic() >= _status_expires:
+            _status_cache = collect_status()
+            _status_expires = time.monotonic() + 5
+        return jsonify(_status_cache)
 
 
 @app.get("/api/mihomo/groups")
@@ -471,6 +499,21 @@ def preferred_set():
     audit("proxy.preferred.set",rc==0,{"node":node})
     return jsonify(data),(200 if rc==0 else 400)
 
+def restore_selection(path, old, new):
+    if not old or old == new:
+        return False
+    code, _ = json_http(MIHOMO_API + path, "PUT", {"name": old}, 10)
+    if code not in (200, 204):
+        return False
+    code, group = json_http(MIHOMO_API + path, timeout=10)
+    return code == 200 and isinstance(group, dict) and group.get("now") == old
+
+
+def selection_error(restored):
+    message = "已确认恢复旧节点" if restored else "未确认恢复旧节点，请检查当前选择"
+    return jsonify(error="节点验证失败，" + message, rolled_back=restored), 502
+
+
 @app.post("/api/mihomo/select")
 @require_auth
 def proxy_select():
@@ -482,11 +525,11 @@ def proxy_select():
     code,result=json_http(MIHOMO_API+path,"PUT",{"name":node},10)
     if code not in (200,204):
         audit("mihomo.select",False,{"group":group,"node":node}); return jsonify(error="节点切换失败"),502
-    time.sleep(1); good,http_code=google_ok(); rolled_back=False
-    if not good and old_node and old_node!=node:
-        json_http(MIHOMO_API+path,"PUT",{"name":old_node},10); rolled_back=True
+    time.sleep(1); good,http_code=google_ok()
+    rolled_back = not good and restore_selection(path, old_node, node)
     audit("mihomo.select",good,{"group":group,"old":old_node,"new":node,"google_http":http_code,"rolled_back":rolled_back})
-    if not good: return jsonify(error="新节点验证失败，已自动恢复旧节点",rolled_back=rolled_back),502
+    if not good:
+        return selection_error(rolled_back)
     return jsonify(ok=True,old=old_node,current=node,google_http=http_code)
 
 @app.post("/api/mihomo/delay")
@@ -804,10 +847,11 @@ def proxy_best():
     delay,node=min(candidates); old=groups[group].get("now",""); path="/proxies/"+urllib.parse.quote(group,safe="")
     code,_=json_http(MIHOMO_API+path,"PUT",{"name":node},10)
     if code not in (200,204): return jsonify(error="最佳节点切换失败"),502
-    time.sleep(1); good,http_code=google_ok(); rolled=False
-    if not good and old and old!=node: json_http(MIHOMO_API+path,"PUT",{"name":old},10); rolled=True
+    time.sleep(1); good,http_code=google_ok()
+    rolled = not good and restore_selection(path, old, node)
     audit("mihomo.select_best",good,{"group":group,"old":old,"new":node,"delay":delay,"google_http":http_code,"rolled_back":rolled})
-    if not good: return jsonify(error="最佳节点无法访问Google，已回滚",rolled_back=rolled),502
+    if not good:
+        return selection_error(rolled)
     return jsonify(ok=True,node=node,delay=delay,google_http=http_code,old=old)
 
 @app.get("/api/mihomo/provider-nodes")

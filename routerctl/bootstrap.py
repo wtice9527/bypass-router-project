@@ -126,7 +126,7 @@ def install_system_dependencies() -> None:
     run([
         "apt-get", "install", "-y", "python3", "python3-venv", "python3-pip",
         "nftables", "iproute2", "curl", "ca-certificates", "unzip",
-        "network-manager", "nodejs",
+        "network-manager", "nodejs", "bind9-dnsutils", "python3-yaml",
     ], timeout=600)
 
 

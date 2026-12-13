@@ -21,7 +21,7 @@ fi
 
 export DEBIAN_FRONTEND=noninteractive
 apt-get update
-apt-get install -y python3 python3-venv python3-pip ca-certificates curl nftables iproute2 unzip network-manager nodejs
+apt-get install -y python3 python3-venv python3-pip bind9-dnsutils python3-yaml ca-certificates curl nftables iproute2 unzip network-manager nodejs
 
 python3 -m venv .venv
 .venv/bin/pip install -e .
