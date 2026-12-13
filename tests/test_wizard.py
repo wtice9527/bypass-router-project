@@ -31,8 +31,8 @@ def test_detect_ssh_port_reads_active_sshd_listener(monkeypatch):
 
 def test_collect_answers_reprompts_after_invalid_lan_cidr(monkeypatch):
     answers = iter([
-        "eth0", "not-a-cidr", "192.168.50.0/24", "192.168.50.2", "192.168.50.1",
-        "n", "0.0.0.0", "8443", "22", "y", "", "", "", "", "",
+        "eth0", "not-a-cidr", "::/64", "192.168.50.0/24", "10.0.0.1", "192.168.50.2", "192.168.50.2", "192.168.50.1",
+        "n", "0.0.0.0", "7890", "8443", "8443", "22", "y", "", "", "", "", "",
         "https://example.com/sub", "Strong-Example-Password-2026!", "Strong-Example-Password-2026!",
     ])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
@@ -70,16 +70,16 @@ def test_build_answers_produces_valid_config_and_secrets(monkeypatch):
     assert secrets["web_admin_password"] == "Strong-Example-Password-2026!"
 
 
-def test_collect_answers_rejects_mismatched_password(monkeypatch):
+def test_collect_answers_retries_mismatched_password(monkeypatch):
     answers = iter([
         "eth0", "192.168.50.0/24", "192.168.50.2", "192.168.50.1",
         "n", "0.0.0.0", "8443", "22", "y", "", "", "", "", "",
-        "https://example.com/sub", "Strong-Example-Password-2026!", "different-password",
+        "https://example.com/sub", "Strong-Example-Password-2026!", "different-password", "Corrected-Test-Password!", "Corrected-Test-Password!",
     ])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     monkeypatch.setattr(wizard.getpass, "getpass", lambda prompt="": next(answers))
-    with pytest.raises(ValueError, match="两次输入的密码不一致"):
-        wizard.collect_answers({})
+    _, secrets = wizard.collect_answers({})
+    assert secrets["web_admin_password"] == "Corrected-Test-Password!"
 
 
 def test_write_answers_uses_private_secret_permissions(tmp_path):
@@ -107,17 +107,17 @@ def test_config_supports_optional_network_management(tmp_path):
     assert config["network_connection"] == "Wired connection 1"
 
 
-def test_collect_answers_requires_detected_networkmanager_connection(monkeypatch):
+def test_collect_answers_allows_skipping_unavailable_networkmanager(monkeypatch):
     answers = iter([
         "enp1s0", "192.168.88.0/24", "192.168.88.2", "192.168.88.1",
-        "y", "0.0.0.0", "8443", "22", "y", "", "", "", "", "",
+        "y", "n", "0.0.0.0", "8443", "22", "y", "", "", "", "", "",
         "https://example.com/sub", "Strong-Example-Password-2026!", "Strong-Example-Password-2026!",
     ])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     monkeypatch.setattr(wizard.getpass, "getpass", lambda prompt="": next(answers))
     monkeypatch.setattr(wizard, "detect_networkmanager_connection", lambda interface: "")
-    with pytest.raises(ValueError, match="NetworkManager 连接"):
-        wizard.collect_answers({})
+    config, _ = wizard.collect_answers({})
+    assert not config["manage_network"] and not config["network_connection"]
 
 
 def test_networkmanager_commands_use_router_address_gateway_and_local_dns():

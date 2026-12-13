@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hmac
+import fcntl
+import hashlib
 import ipaddress
 import json
 import os
@@ -134,7 +136,7 @@ def adguard_summary() -> dict:
     if code != 200: return {"available":False,"error":status.get("error","unavailable")}
     c2,stats=json_http(ADGUARD_API+"/control/stats",timeout=8); c3,filt=json_http(ADGUARD_API+"/control/filtering/status",timeout=8)
     s=stats if c2==200 else {}; f=filt if c3==200 else {}
-    return {"available":True,"running":status.get("running",False),"protection_enabled":status.get("protection_enabled",False),"dns_port":status.get("dns_port"),"num_dns_queries":s.get("num_dns_queries",0),"num_blocked_filtering":s.get("num_blocked_filtering",0),"avg_processing_time":s.get("avg_processing_time",0),"filters":len(f.get("filters") or []),"user_rules":len(f.get("user_rules") or [])}
+    return {"available":True,"stats_available":c2==200,"filters_available":c3==200,"running":status.get("running",False),"protection_enabled":status.get("protection_enabled",False),"dns_port":status.get("dns_port"),"num_dns_queries":s.get("num_dns_queries",0),"num_blocked_filtering":s.get("num_blocked_filtering",0),"avg_processing_time":s.get("avg_processing_time",0),"filters":len(f.get("filters") or []),"user_rules":len(f.get("user_rules") or [])}
 
 
 def audit(event: str, ok: bool, details: dict | None = None):
@@ -173,9 +175,12 @@ def service_state(name: str) -> str:
     return out if rc == 0 else (out or "inactive")
 
 
-def dig(name: str, qtype: str = "A") -> list[str]:
-    rc, out = run(["dig", "+time=3", "+tries=1", "+short", "@127.0.0.1", name, qtype], 6)
-    return [x for x in out.splitlines() if x] if rc == 0 else []
+def dig(name: str, qtype: str = "A") -> list[str] | None:
+    rc, out = run(["dig", "+time=3", "+tries=1", "+noall", "+comments", "+answer", "@127.0.0.1", name, qtype], 6)
+    if rc or "status: NOERROR," not in out:
+        return None
+    return [fields[-1] for line in out.splitlines() if not line.startswith(";")
+            and len(fields := line.split()) >= 5 and fields[3] == qtype]
 
 
 def google_ok() -> tuple[bool, str]:
@@ -186,6 +191,14 @@ def google_ok() -> tuple[bool, str]:
 
 
 def privacy_config() -> tuple[bool, dict]:
+    import yaml
+    try:
+        return read_privacy_config()
+    except (OSError, KeyError, AttributeError, TypeError, yaml.YAMLError):
+        return False, {}
+
+
+def read_privacy_config() -> tuple[bool, dict]:
     import yaml
     mosdns = yaml.safe_load(Path("/etc/bypass-router/mosdns/config.yaml").read_text()) or {}
     plugins = mosdns.get("plugins") or []
@@ -229,6 +242,16 @@ def tproxy_state() -> dict:
     }
 
 
+def cpu_percent():
+    def sample():
+        fields = list(map(int, Path("/proc/stat").read_text().splitlines()[0].split()[1:9]))
+        return sum(fields), sum(fields[3:5])
+    total, idle = sample()
+    time.sleep(0.12)
+    end, rest = sample()
+    return round(100 * (1 - (rest - idle) / (end - total)), 1) if end > total else None
+
+
 def system_metrics() -> dict:
     def first(path: str) -> str:
         try:
@@ -244,6 +267,7 @@ def system_metrics() -> dict:
     disk = os.statvfs("/")
     return {
         "uptime_seconds": int(uptime),
+        "cpu_percent": cpu_percent(),
         "memory_used_percent": round(used / mem.get("MemTotal", 1) * 100, 1),
         "disk_used_percent": round((disk.f_blocks - disk.f_bavail) / disk.f_blocks * 100, 1),
     }
@@ -350,6 +374,11 @@ def index():
     return resp
 
 
+@app.get("/console.js")
+def console_script():
+    return send_from_directory(APP_DIR / "static", "console.js")
+
+
 @app.get("/app.js")
 def js():
     return send_from_directory(APP_DIR / "static", "app.js")
@@ -446,21 +475,23 @@ def collect_status():
         )}
         p_ok, p_details = privacy_config()
         g_ok, g_code = google.result()
+        answers = {key: future.result() for key, future in dns.items()}
         return {
             "services": {name: task.result() for name, task in services.items()},
             "dns": {
                 "privacy_healthy": p_ok,
                 "privacy": p_details,
-                "baidu_a": dns["baidu_a"].result()[:4],
-                "domestic_aaaa": dns["domestic_aaaa"].result()[-4:],
-                "google_a": dns["google_a"].result()[:6],
-                "google_aaaa_empty": not dns["google_aaaa"].result(),
+                "baidu_a": answers["baidu_a"] and answers["baidu_a"][:4],
+                "domestic_aaaa": answers["domestic_aaaa"] and answers["domestic_aaaa"][-4:],
+                "google_a": answers["google_a"] and answers["google_a"][:6],
+                "google_aaaa_empty": None if answers["google_aaaa"] is None else not answers["google_aaaa"],
                 "path": "AdGuard → MosDNS → 国内域名：AliDNS/DNSPod DoH；全球域名：Mihomo 代理 → Cloudflare/Google DoH",
             },
             "google": {"healthy": g_ok, "http_code": g_code},
             **{key: task.result() for key, task in checks.items()},
             "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
             "system": system_metrics(),
+            "allow_tailscale": os.getenv("BYPASS_ROUTER_ALLOW_TAILSCALE", "true").lower() == "true",
             "watchdog": load_watchdog(),
         }
 
@@ -470,7 +501,7 @@ def collect_status():
 def status():
     global _status_cache, _status_expires
     with _status_lock:
-        if _status_cache is None or time.monotonic() >= _status_expires:
+        if _status_cache is None or time.monotonic() >= _status_expires or request.args.get("fresh") == "1":
             _status_cache = collect_status()
             _status_expires = time.monotonic() + 5
         return jsonify(_status_cache)
@@ -541,20 +572,27 @@ def proxy_delay():
     path="/proxies/%s/delay?timeout=5000&url=%s"%(urllib.parse.quote(node,safe=""),urllib.parse.quote("https://cp.cloudflare.com/generate_204",safe=""))
     code,result=json_http(MIHOMO_API+path,timeout=8); return jsonify(ok=code==200,**result),(200 if code==200 else 502)
 
+UPDATE_REPORT = Path("/var/lib/mihomo/providers/update-result.json")
+
+
 @app.post("/api/mihomo/refresh")
 @require_auth
 def proxy_refresh():
     if not require_csrf():
         return jsonify(error="invalid csrf token"), 403
-    rc, out = run(["systemctl", "start", "mihomo-provider-update.service"], 60)
-    if rc != 0:
-        return jsonify(error="订阅更新失败", output=out[-1500:]), 502
-    code, data = json_http(MIHOMO_API + "/providers/proxies", timeout=8)
-    if code != 200 or "main" not in data.get("providers", {}):
-        return jsonify(error="订阅已下载，但 Mihomo 未加载 provider"), 502
-    provider = data["providers"]["main"]
-    result={"ok":True,"provider":"main","proxy_count":len(provider.get("proxies",[])),"updated_at":provider.get("updatedAt")}
-    audit("mihomo.provider.refresh",True,{"proxy_count":result["proxy_count"]}); return jsonify(result)
+    report = UPDATE_REPORT
+    previous = report.stat().st_mtime_ns if report.exists() else None
+    rc, out = run(["systemctl", "start", "bypass-router-provider-update.service"], 180)
+    if rc or not report.exists() or report.stat().st_mtime_ns == previous:
+        return jsonify(error="订阅更新未完成，请查看服务日志"), 502
+    try:
+        results = json.loads(report.read_text())["results"]
+        failed = sum(not item["ok"] for item in results)
+    except (ValueError, KeyError, TypeError, OSError):
+        return jsonify(error="无法读取本次订阅更新结果"), 502
+    audit("mihomo.provider.refresh", not failed, {"failed": failed, "total": len(results)})
+    return jsonify(ok=not failed, results=results)
+
 
 @app.post("/api/service/<name>/<verb>")
 @require_auth
@@ -807,8 +845,11 @@ def rule_analysis():
 def proxy_connections():
     code,data=json_http(MIHOMO_API+"/connections",timeout=8)
     if code!=200: return jsonify(error="无法读取连接"),502
+    if request.args.get("summary") == "1":
+        return jsonify(upload_total=data.get("uploadTotal", 0), download_total=data.get("downloadTotal", 0),
+                       count=len(data.get("connections") or []))
     items=[]
-    for c in data.get("connections",[]):
+    for c in data.get("connections") or []:
         m=c.get("metadata") or {}; host=m.get("host") or m.get("destinationIP") or m.get("remoteDestination") or "—"
         items.append({"id":c.get("id"),"host":host,"network":m.get("network"),"type":m.get("type"),"source":m.get("sourceIP"),"source_port":m.get("sourcePort"),"destination_port":m.get("destinationPort"),"inbound":m.get("inboundName"),"upload":c.get("upload",0),"download":c.get("download",0),"start":c.get("start"),"chains":c.get("chains",[]),"rule":c.get("rule"),"rule_payload":c.get("rulePayload")})
     return jsonify(upload_total=data.get("uploadTotal",0),download_total=data.get("downloadTotal",0),memory=data.get("memory",0),connections=items)
@@ -886,13 +927,101 @@ def audit_api():
 @app.get("/api/logs")
 @require_auth
 def logs():
-    rc, out = run(["journalctl", "-u", "mihomo", "-u", "mosdns", "-u", "adguardhome",
-                   "-u", "bypass-router-tproxy", "--since", "-30 min", "--no-pager",
-                   "-n", "120", "-o", "short-iso"], 12)
+    units = ("mihomo", "mosdns", "adguardhome", "bypass-router-tproxy", "bypass-router-provider-update")
+    unit, level = request.args.get("unit"), request.args.get("level")
+    if (unit and unit not in units) or (level and level not in ("err", "warning", "info")):
+        return jsonify(error="无效的日志筛选条件"), 400
+    args = ["journalctl", "--since", "-30 min", "--no-pager", "-n", "300", "-o", "short-iso"]
+    for name in ([unit] if unit else units):
+        args.extend(["-u", name])
+    if level:
+        args.extend(["-p", level])
+    rc, out = run(args, 12)
     # Redact common token/credential patterns before returning.
     out = re.sub(r"(?i)(token|password|passwd|secret|uuid|authorization)[=: ]+[^\s,]+", r"\1=[REDACTED]", out)
     out = re.sub(r"https?://[^\s]+(?:subscribe|subscription)[^\s]*", "[REDACTED_URL]", out)
-    return Response(out if rc == 0 else "无法读取日志", mimetype="text/plain")
+    return Response(out if rc == 0 else "无法读取日志", status=502 if rc else 200, mimetype="text/plain")
+
+
+
+SETTINGS_DIR = SECRET_FILE.parent / "console"
+NETWORK_KEYS = ("interface", "lan_cidr", "router_ipv4", "upstream_gateway", "web_port", "ssh_port", "enable_tailscale_access")
+WATCH_LIMITS = {"watchdog_failure_threshold": (2, 20), "watchdog_cooldown_seconds": (60, 86400)}
+
+
+def deployment():
+    if (APP_DIR / "deployment.json").is_file():
+        from router_config import load, validate
+        return load(APP_DIR / "deployment.json"), validate
+    from routerctl.config import DEFAULTS, validate
+    return dict(DEFAULTS), validate
+
+
+def validate_settings(data, base, validate):
+    if not isinstance(data, dict) or set(data) != {"network", "watchdog"}:
+        raise ValueError("配置结构不正确")
+    network, watch = data["network"], data["watchdog"]
+    if not isinstance(network, dict) or set(network) != set(NETWORK_KEYS):
+        raise ValueError("网络参数不完整")
+    for key, value in network.items():
+        if type(value) is not type(base[key]):
+            raise ValueError("网络参数类型错误")
+    if not isinstance(watch, dict) or set(watch) != set(WATCH_LIMITS):
+        raise ValueError("巡检参数不完整")
+    for key, (lo, hi) in WATCH_LIMITS.items():
+        if type(watch[key]) is not int or not lo <= watch[key] <= hi:
+            raise ValueError(f"参数范围为 {lo} 至 {hi}")
+    validate({**base, **network, **watch})
+
+
+def save_json(path, data):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        json.dump(data, tmp, ensure_ascii=False)
+    os.replace(tmp.name, path)
+
+
+@app.route("/api/console", methods=["GET", "POST"])
+@require_auth
+def console_settings():
+    if request.method == "POST" and not require_csrf():
+        return jsonify(error="invalid csrf token"), 403
+    base, validate = deployment()
+    active = {k: base[k] for k in NETWORK_KEYS}
+    SETTINGS_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+    current = SETTINGS_DIR / "settings.json"
+    with (SETTINGS_DIR / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        settings = json.loads(current.read_text()) if current.exists() else {
+            "network": active, "watchdog": {k: base[k] for k in WATCH_LIMITS}}
+        backups = {p.stem: p for p in SETTINGS_DIR.glob("snapshot-*.json") if p.is_file()}
+        if request.method == "POST":
+            body = request.get_json(silent=True)
+            action = body.get("action") if isinstance(body, dict) else None
+            try:
+                if action in ("network", "watchdog"):
+                    settings[action] = body.get("values")
+                elif action == "restore" and str(body.get("id")) in backups:
+                    snapshot = json.loads(backups[body["id"]].read_text())
+                    settings = snapshot["data"]
+                    if hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest() != snapshot["sha256"]:
+                        raise ValueError("快照校验失败")
+                elif action != "backup":
+                    return jsonify(error="无效操作或快照不存在"), 400
+                validate_settings(settings, base, validate)
+            except (KeyError, TypeError, ValueError):
+                return jsonify(error="请检查网段、网关、端口冲突、巡检范围或快照完整性"), 400
+            if action == "backup":
+                name = "snapshot-" + datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+                digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
+                save_json(SETTINGS_DIR / (name + ".json"), {"data": settings, "sha256": digest})
+            else:
+                save_json(current, settings)
+            audit("console." + action, True)
+            return jsonify(ok=True)
+        if request.args.get("export") == "1":
+            validate_settings(settings, base, validate)
+            return jsonify({**base, **settings["network"], **settings["watchdog"]})
+        return jsonify(**settings, active=active, backups=sorted(backups, reverse=True))
 
 
 if __name__ == "__main__":

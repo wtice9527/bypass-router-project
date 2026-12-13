@@ -24,6 +24,20 @@ GOOGLE_REPAIR_THRESHOLD = int(os.environ.get("WATCHDOG_FAILURE_THRESHOLD", "3"))
 REPAIR_COOLDOWN_SECONDS = int(os.environ.get("WATCHDOG_COOLDOWN_SECONDS", "900"))
 
 
+def load_thresholds(path=Path("/etc/bypass-router-web/console/settings.json")):
+    try:
+        values = json.loads(path.read_text())["watchdog"]
+        threshold, cooldown = values["watchdog_failure_threshold"], values["watchdog_cooldown_seconds"]
+        if type(threshold) is int and type(cooldown) is int and 2 <= threshold <= 20 and 60 <= cooldown <= 86400:
+            return threshold, cooldown
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return GOOGLE_REPAIR_THRESHOLD, REPAIR_COOLDOWN_SECONDS
+
+
+GOOGLE_REPAIR_THRESHOLD, REPAIR_COOLDOWN_SECONDS = load_thresholds()
+
+
 def run(argv: list[str], timeout: int = 15) -> subprocess.CompletedProcess[str]:
     try:
         return subprocess.run(argv, text=True, stdout=subprocess.PIPE,

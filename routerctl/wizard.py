@@ -81,15 +81,22 @@ def ask_bool(prompt: str, default: bool = True) -> bool:
 
 
 def ask_int(prompt: str, default: int, minimum: int = 1, maximum: int = 65535) -> int:
-    value = int(ask(prompt, str(default)))
-    if not minimum <= value <= maximum:
-        raise ValueError(f"{prompt}必须位于 {minimum}-{maximum}")
-    return value
+    while True:
+        try:
+            value = int(ask(prompt, str(default)))
+            if minimum <= value <= maximum:
+                return value
+        except ValueError:
+            pass
+        print(f"请输入 {minimum} 到 {maximum} 之间的整数")
 
 
 def ask_list(prompt: str, default: list[str]) -> list[str]:
-    value = ask(prompt, ",".join(default))
-    return [item.strip() for item in value.split(",") if item.strip()]
+    while True:
+        values = [v.strip() for v in ask(prompt, ",".join(default)).split(",") if v.strip()]
+        if values and all(v.startswith(("tls://", "https://")) for v in values):
+            return values
+        print("请使用 https:// 或 tls:// 加密 DNS 地址")
 
 
 def ask_validated(prompt: str, default: str, validator) -> str:
@@ -105,33 +112,72 @@ def ask_validated(prompt: str, default: str, validator) -> str:
 def collect_answers(detected: dict | None = None) -> tuple[dict, dict]:
     detected = detected or {}
     config = dict(DEFAULTS)
-    interface = ask_validated("LAN 网络接口", detected.get("interface", config["interface"]),
-                              lambda value: None if re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", value) else (_ for _ in ()).throw(ValueError("接口名称格式错误")))
-    lan_cidr = ask_validated("LAN 网段 CIDR", detected.get("lan_cidr", config["lan_cidr"]),
-                             lambda value: ipaddress.ip_network(value, strict=False))
-    router_ipv4 = ask_validated("旁路由本机 IPv4", detected.get("router_ipv4", config["router_ipv4"]),
-                                ipaddress.ip_address)
-    gateway = ask_validated("上游主路由/网关 IPv4", detected.get("upstream_gateway", config["upstream_gateway"]),
-                            ipaddress.ip_address)
-    manage_network = ask_bool("由安装脚本配置本机静态 IPv4（NetworkManager）", False)
-    web_bind = ask("Web 控制台监听地址", config["web_bind"])
-    web_port = ask_int("Web 控制台端口", config["web_port"])
-    ssh_port = ask_int("当前 sshd 实际监听端口（仅用于防火墙放行）", detect_ssh_port())
+    print("[1/3] 局域网与管理访问")
+    def check_interface(value):
+        if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", value):
+            raise ValueError("接口名称格式错误")
+
+    def check_network(value):
+        if ipaddress.IPv4Network(value, strict=False).prefixlen > 30:
+            raise ValueError("网段应至少容纳两个可用地址")
+
+    def check_host(value):
+        address = ipaddress.IPv4Address(value)
+        if address not in network or address in (network.network_address, network.broadcast_address):
+            raise ValueError("请使用 LAN 网段内的可用主机地址")
+
+    def check_gateway(value):
+        check_host(value)
+        if value == router_ipv4:
+            raise ValueError("网关不能与旁路由地址相同")
+
+    interface = ask_validated("LAN 网络接口", detected.get("interface", config["interface"]), check_interface)
+    lan_cidr = ask_validated("LAN 网段 CIDR", detected.get("lan_cidr", config["lan_cidr"]), check_network)
+    network = ipaddress.IPv4Network(lan_cidr, strict=False)
+    router_ipv4 = ask_validated("旁路由本机 IPv4", detected.get("router_ipv4", config["router_ipv4"]), check_host)
+    gateway = ask_validated("上游主路由/网关 IPv4", detected.get("upstream_gateway", config["upstream_gateway"]), check_gateway)
+    while True:
+        manage_network = ask_bool("由安装脚本配置本机静态 IPv4（NetworkManager）", False)
+        connection = detect_networkmanager_connection(interface) if manage_network else ""
+        if not manage_network or connection:
+            break
+        print("未检测到该接口的 NetworkManager 连接，请先使用 nmcli 管理接口，或选择不修改本机网络")
+    web_bind = ask_validated("Web 控制台监听地址", config["web_bind"], ipaddress.IPv4Address)
+    reserved = {v for k, v in config.items() if k.endswith("_port") and k not in ("web_port", "ssh_port")}
+
+    def ask_port(prompt, default):
+        while True:
+            port = ask_int(prompt, default)
+            if port not in reserved:
+                reserved.add(port)
+                return port
+            print("端口与其他服务冲突，请重新输入")
+
+    web_port = ask_port("Web 控制台端口", config["web_port"])
+    ssh_port = ask_port("当前 sshd 实际监听端口（仅用于防火墙放行）", detect_ssh_port())
     tailscale = ask_bool("允许 Tailscale 网段访问 Web 控制台", config["enable_tailscale_access"])
+    print("[2/3] DNS 与巡检")
     domestic_doh = ask_list("国内加密 DNS（逗号分隔）", config["domestic_doh"])
     global_doh = ask_list("全球加密 DNS（逗号分隔，经代理）", config["global_doh"])
     health_url = ask("代理健康检查 URL", config["proxy_health_url"])
     failure_threshold = ask_int("Watchdog 连续失败修复阈值", config["watchdog_failure_threshold"], 2, 20)
     cooldown = ask_int("Watchdog 修复冷却秒数", config["watchdog_cooldown_seconds"], 60, 86400)
-    subscription_url = ask("Mihomo 订阅 HTTPS URL")
-    password = getpass.getpass("Web 管理密码（至少 12 个字符）: ")
-    confirmation = getpass.getpass("再次输入 Web 管理密码: ")
-    if password != confirmation:
-        raise ValueError("两次输入的密码不一致")
+    print("[3/3] 订阅与登录")
+    while True:
+        subscription_url = getpass.getpass("Mihomo 订阅 HTTPS URL（不回显）: ").strip()
+        if subscription_url.startswith("https://") and len(subscription_url) > 8:
+            break
+        print("订阅地址只允许 HTTPS")
+    while True:
+        password = getpass.getpass("Web 管理密码（至少 12 个字符）: ")
+        confirmation = getpass.getpass("再次输入 Web 管理密码: ")
+        if password != confirmation:
+            print("两次输入的密码不一致，请重新输入")
+        elif len(password) < 12:
+            print("Web 管理密码至少需要 12 个字符")
+        else:
+            break
 
-    connection = detect_networkmanager_connection(interface) if manage_network else ""
-    if manage_network and not connection:
-        raise ValueError("未检测到该接口的 NetworkManager 连接；请先用 nmcli 管理此接口，或在向导中选择不修改本机网络")
     config.update({
         "interface": interface,
         "lan_cidr": lan_cidr,
@@ -155,11 +201,6 @@ def collect_answers(detected: dict | None = None) -> tuple[dict, dict]:
     })
     secrets = {"subscription_url": subscription_url, "web_admin_password": password}
     validate(config)
-    tmp = Path(os.devnull)
-    if not subscription_url.startswith("https://"):
-        raise ValueError("订阅地址只允许 HTTPS")
-    if len(password) < 12:
-        raise ValueError("Web 管理密码至少需要 12 个字符")
     return config, secrets
 
 

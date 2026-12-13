@@ -1,3 +1,5 @@
+import json
+import runpy
 import importlib.util
 from pathlib import Path
 from unittest.mock import Mock
@@ -82,3 +84,83 @@ def test_status_concurrent_polling_and_expiry(web):
         with client.session_transaction() as session:
             session.update(authenticated=True, auth_generation=web.auth_generation())
         assert client.get("/api/status").json == {"sample": 2}
+
+
+@pytest.fixture
+def console_client(web, tmp_path):
+    web.AUDIT_LOG = tmp_path / "audit.log"
+    client = web.app.test_client()
+    with client.session_transaction() as session:
+        session.update(authenticated=True, auth_generation=web.auth_generation(), csrf="test")
+    client.environ_base["HTTP_X_CSRF_TOKEN"] = "test"
+    return client
+
+
+def test_settings_require_auth_and_csrf(web, console_client):
+    assert web.app.test_client().get("/api/console").status_code == 401
+    response = console_client.post("/api/console", json={"action": "backup"}, headers={"X-CSRF-Token": "wrong"})
+    assert response.status_code == 403
+    assert not web.SETTINGS_DIR.exists()
+
+
+def test_settings_snapshot_and_export(web, console_client):
+    def save(action, **kwargs):
+        return console_client.post("/api/console", json=dict(action=action, **kwargs)).status_code
+
+    original = console_client.get("/api/console").json
+    network = original["network"]
+    assert save("network", values=dict(network, web_port=network["ssh_port"])) == 400
+    assert save("network", values=dict(network, upstream_gateway="10.0.0.1")) == 400
+    assert save("network", values=dict(network, web_port=18443)) == 200
+    watch = original["watchdog"]
+    assert save("watchdog", values=dict(watch, watchdog_failure_threshold=True)) == 400
+    assert save("watchdog", values=dict(watch, watchdog_failure_threshold=7)) == 200
+    watchdog = runpy.run_path(str(ROOT / "assets/scripts/bypass-router-watchdog.py"))
+    assert watchdog["load_thresholds"](web.SETTINGS_DIR / "settings.json")[0] == 7
+    assert save("backup") == 200
+    snapshot = console_client.get("/api/console").json["backups"][0]
+    assert save("network", values=network) == 200
+    assert save("restore", id=snapshot) == 200
+    assert console_client.get("/api/console").json["active"] == network
+    exported = console_client.get("/api/console?export=1").json
+    assert exported["web_port"] == 18443
+    assert not {"subscription_url", "web_admin_password"}.intersection(exported)
+    path = web.SETTINGS_DIR / (snapshot + ".json")
+    path.write_text(path.read_text().replace("18443", "19443"))
+    assert save("restore", id=snapshot) == 400
+    assert console_client.get("/api/console?export=1").json == exported
+
+
+@pytest.mark.parametrize("rc,output,expected", [
+    (1, "timeout", None),
+    (0, "status: SERVFAIL,", None),
+    (0, "status: NOERROR,", []),
+    (0, ";; status: NOERROR,\nexample.test. 10 IN A 192.0.2.1", ["192.0.2.1"]),
+])
+def test_dns_results(web, rc, output, expected):
+    web.run = Mock(return_value=(rc, output))
+    assert web.dig("example.test") == expected
+
+
+def test_update_reports_partial_failure(web, console_client, tmp_path):
+    web.UPDATE_REPORT = tmp_path / "result.json"
+    results = [dict(name="a", ok=True, proxy_count=10), dict(name="b", ok=False)]
+
+    def update(command, timeout):
+        assert command == ["systemctl", "start", "bypass-router-provider-update.service"]
+        web.UPDATE_REPORT.write_text(json.dumps(dict(results=results)))
+        return 0, ""
+
+    web.run = update
+    assert console_client.post("/api/mihomo/refresh").json == dict(ok=False, results=results)
+    web.run = Mock(return_value=(0, ""))
+    assert console_client.post("/api/mihomo/refresh").status_code == 502
+
+
+def test_logs_filter_and_traffic_summary(web, console_client):
+    web.run = Mock(return_value=(0, "ok"))
+    assert console_client.get("/api/logs?unit=invalid").status_code == 400
+    assert console_client.get("/api/logs?unit=mihomo&level=err").status_code == 200
+    assert web.run.call_args.args[0][-4:] == ["-u", "mihomo", "-p", "err"]
+    web.json_http = Mock(return_value=(200, dict(uploadTotal=2, downloadTotal=3, connections=[{}])))
+    assert console_client.get("/api/mihomo/connections?summary=1").json == dict(count=1, upload_total=2, download_total=3)

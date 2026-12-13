@@ -89,6 +89,9 @@ def prepare_stage(config_path: str, secrets_path: str | None, require_secrets: b
 
     web = stage / "rootfs/opt/bypass-router-web"
     shutil.copytree(ROOT / "assets/web", web, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    copy_file(ROOT / "routerctl/config.py", web / "router_config.py", 0o600)
+    (web / "deployment.json").write_text(json.dumps(public(config)))
+    (web / "deployment.json").chmod(0o600)
     scripts = stage / "rootfs/usr/local/sbin"
     scripts.mkdir(parents=True, exist_ok=True)
     for src in (ROOT / "assets/scripts").iterdir():
@@ -182,7 +185,8 @@ def validate_stage(config_path: str, secrets_path: str | None = None) -> None:
                 run([sys.executable, "-m", "py_compile", str(py)])
         node = shutil.which("node")
         if node:
-            run([node, "--check", str(stage / "rootfs/opt/bypass-router-web/static/app.js")])
+            for script in sorted((stage / "rootfs/opt/bypass-router-web/static").glob("*.js")):
+                run([node, "--check", str(script)])
         print("配置和项目静态校验通过")
     finally:
         td.cleanup()

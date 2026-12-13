@@ -90,6 +90,8 @@ def validate(c: dict) -> None:
     gateway = ipaddress.ip_address(c["upstream_gateway"])
     if router not in net or gateway not in net:
         raise ValueError("旁路由地址和上游网关必须位于 LAN 网段")
+    if gateway in {net.network_address, net.broadcast_address}:
+        raise ValueError("网关不能是网络地址或广播地址")
     if router == gateway or router in {net.network_address, net.broadcast_address}:
         raise ValueError("旁路由地址无效或与上游网关冲突")
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,15}", str(c["interface"])):

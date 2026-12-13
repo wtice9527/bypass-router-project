@@ -4,4 +4,5 @@ After=network-online.target mihomo.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=175
 ExecStart=/usr/local/sbin/mihomo-provider-fetch

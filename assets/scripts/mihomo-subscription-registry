@@ -139,13 +139,14 @@ def main(a):
         result=[]
         for x in es:
             if not x.get('enabled'):continue
-            try:download(x);result.append({'id':x['id'],'ok':True,'proxy_count':x['proxy_count']})
-            except Exception as ex:x['last_error']=public_error(ex);result.append({'id':x['id'],'ok':False})
+            try:download(x);result.append({'id':x['id'],'name':x['name'],'ok':True,'proxy_count':x['proxy_count']})
+            except Exception as ex:x['last_error']=public_error(ex);result.append({'id':x['id'],'name':x['name'],'ok':False})
         active=next((x for x in es if x.get('active')),None)
         if active and any(r['id'] == active['id'] and r['ok'] for r in result):
             activate(es, active)
         else:
             save(es)
+        atomic(PROVIDER.parent / 'update-result.json', json.dumps({'results':result}).encode())
         return {'results':result}
 
 ap=argparse.ArgumentParser();sp=ap.add_subparsers(dest='cmd',required=True)
