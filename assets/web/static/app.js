@@ -35,11 +35,24 @@ const esc = (v) =>
         c
       ],
   );
-const toast = (m) => {
-  const e = $("#toast");
-  e.textContent = m;
-  e.classList.remove("hidden");
-  setTimeout(() => e.classList.add("hidden"), 4500);
+let toastTimer;
+const toast = (message, error = false) => {
+  const el = $("#toast");
+  const bad = error || /失败|错误|异常|超时|error|failed|timeout|HTTP [45]/i.test(String(message));
+  if (el.dataset.error === "true" && !bad && !el.classList.contains("hidden")) return;
+  clearTimeout(toastTimer);
+  el.dataset.error = String(bad);
+  el.setAttribute("role", bad ? "alert" : "status");
+  const text = document.createElement("span");
+  text.textContent = message;
+  const close = document.createElement("button");
+  close.type = "button";
+  close.className = "mini";
+  close.textContent = "关闭";
+  close.onclick = () => el.classList.add("hidden");
+  el.replaceChildren(text, close);
+  el.classList.remove("hidden");
+  if (!bad) toastTimer = setTimeout(() => el.classList.add("hidden"), 4500);
 };
 async function api(u, o = {}) {
   const r = await fetch(u, o),
@@ -135,6 +148,8 @@ $("#reveal").onclick = () => {
   $("#reveal").setAttribute("aria-label", showing ? "隐藏密码" : "显示密码");
 };
 function showLogin() {
+  csrf = "";
+  $("#password").value = "";
   clearInterval(statusTimer);
   clearInterval(proxyTimer);
   $("#app").classList.add("hidden");

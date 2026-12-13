@@ -1826,3 +1826,7 @@ button[aria-busy="true"]:after {
     width: 100%;
   }
 }
+
+/* Keep actionable errors visible until dismissed. */
+.toast:not(.hidden) { display: flex; align-items: center; gap: 0.75rem; }
+.toast[data-error="true"] { border: 1px solid var(--red, #e05a68); }

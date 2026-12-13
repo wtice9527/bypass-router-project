@@ -39,6 +39,10 @@ def atomic(path, data):
             Path(tmp.name).unlink(missing_ok=True)
 
 
+class RollbackError(RuntimeError):
+    pass
+
+
 @contextmanager
 def activation(backup_root, provider, url, state):
     backup_root.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -56,7 +60,10 @@ def activation(backup_root, provider, url, state):
                 atomic(path, saved.read_bytes())
             else:
                 path.unlink(missing_ok=True)
-        reload_provider()
+        try:
+            reload_provider()
+        except Exception:
+            raise RollbackError('Mihomo回滚加载失败') from None
         raise
 
 

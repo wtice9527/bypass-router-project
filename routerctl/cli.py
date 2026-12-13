@@ -263,6 +263,8 @@ def backup_existing(prefix: Path, rels: list[Path], version: str) -> Path:
     if prefix == Path("/"):
         states = {u: run(["systemctl", "is-enabled", u], False).stdout.strip() for u in UNITS}
         (backup / "units.json").write_text(json.dumps(states, ensure_ascii=False, indent=2) + "\n")
+        active = {u: run(["systemctl", "is-active", u], False).stdout.strip() == "active" for u in UNITS}
+        (backup / "active-units.json").write_text(json.dumps(active) + "\n")
     return backup
 
 
@@ -366,6 +368,36 @@ def apply(config_path: str, secrets_path: str, prefix: str, yes: bool, action: s
         td.cleanup()
 
 
+def restore_units(states: dict, installed: bool, active: dict | None = None) -> None:
+    run(["systemctl", "daemon-reload"])
+    failures = []
+
+    def check(*args):
+        try:
+            run(["systemctl", *args], timeout=45)
+        except (RuntimeError, OSError):
+            failures.append(" ".join(args))
+
+    for unit in UNITS:
+        state = states.get(unit)
+        if state == "enabled":
+            check("enable", unit)
+        elif state == "enabled-runtime":
+            check("enable", "--runtime", unit)
+        elif state == "disabled":
+            check("disable", unit)
+        # Older backups only record enablement, not live state.
+        should_run = (active[unit] if active is not None else
+                      installed and (not unit.endswith(".timer") or state in {"enabled", "enabled-runtime"}))
+        if should_run:
+            check("restart", unit)
+            check("is-active", "--quiet", unit)
+        elif run(["systemctl", "is-active", "--quiet", unit], False, timeout=45).returncode == 0:
+            check("stop", unit)
+    if failures:
+        raise RuntimeError("备份文件已恢复，但服务状态恢复失败：" + ", ".join(failures))
+
+
 def restore_backup(prefix: Path, backup: Path, partial: list[dict] | None = None) -> None:
     index = backup / "files.json"
     rootfs = backup / "rootfs"
@@ -409,11 +441,16 @@ def restore_backup(prefix: Path, backup: Path, partial: list[dict] | None = None
         previous = json.loads((rootfs / manifest).read_text())
         if not isinstance(previous, dict) or not isinstance(previous.get("files"), list):
             raise ValueError("备份 manifest 无效")
-    states = None
+    states = active = None
     if prefix == Path("/"):
         states = json.loads((backup / "units.json").read_text())
         if not isinstance(states, dict) or not all(isinstance(v, str) for v in states.values()):
             raise ValueError("备份服务状态无效")
+        active_file = backup / "active-units.json"
+        if active_file.exists():
+            active = json.loads(active_file.read_text())
+            if not isinstance(active, dict) or set(active) != set(UNITS) or not all(type(v) is bool for v in active.values()):
+                raise ValueError("备份服务运行状态无效")
 
     current = current_manifest(prefix)
     managed = current.get("files", []) + (partial or [])
@@ -430,14 +467,7 @@ def restore_backup(prefix: Path, backup: Path, partial: list[dict] | None = None
     if str(manifest) not in backed:
         (prefix / manifest).unlink(missing_ok=True)
     if states is not None:
-        run(["systemctl", "daemon-reload"], False)
-        for unit, state in states.items():
-            if state in {"enabled", "enabled-runtime", "linked", "linked-runtime", "alias"}:
-                run(["systemctl", "enable", unit], False)
-            else:
-                run(["systemctl", "disable", unit], False)
-        for unit in ["mihomo", "mosdns", "adguardhome", "bypass-router-input-guard", "bypass-router-tproxy", "bypass-router-web"]:
-            run(["systemctl", "restart", unit], False)
+        restore_units(states, str(manifest) in backed, active)
 
 
 def rollback(prefix: str, backup: str | None, yes: bool) -> None:
@@ -457,7 +487,7 @@ def rollback(prefix: str, backup: str | None, yes: bool) -> None:
             selected = candidates[-1]
     try:
         restore_backup(target, selected)
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         raise SystemExit(f"回滚失败：{exc}") from exc
     print("已从备份恢复：", selected)
 

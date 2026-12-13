@@ -96,6 +96,26 @@ def test_failure_cleanup_stops_units_before_file_restore(monkeypatch):
     assert ["systemctl", "stop", "bypass-router-watchdog.timer"] in calls
 
 
+def test_restore_units_reports_failed_runtime_even_if_restart_succeeds(monkeypatch):
+    from subprocess import CompletedProcess
+    import pytest
+    from routerctl import cli
+
+    calls = []
+
+    def run(args, check=True, timeout=120):
+        calls.append(args)
+        if args == ["systemctl", "is-active", "--quiet", "mihomo.service"]:
+            raise RuntimeError("inactive")
+        return CompletedProcess(args, 0 if check else 3)
+
+    monkeypatch.setattr(cli, "run", run)
+    with pytest.raises(RuntimeError, match="服务状态恢复失败.*mihomo.service"):
+        cli.restore_units({"bypass-router-watchdog.timer": "enabled"}, True)
+    assert ["systemctl", "restart", "bypass-router-watchdog.timer"] in calls
+    assert ["systemctl", "restart", "bypass-router-provider-update.timer"] not in calls
+
+
 def test_invalid_backup_preserves_installation(tmp_path):
     import pytest
 

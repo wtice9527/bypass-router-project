@@ -149,7 +149,7 @@ def test_update_reports_partial_failure(web, console_client, tmp_path):
     def update(command, timeout):
         assert command == ["systemctl", "start", "bypass-router-provider-update.service"]
         web.UPDATE_REPORT.write_text(json.dumps(dict(results=results)))
-        return 0, ""
+        return 1, ""
 
     web.run = update
     assert console_client.post("/api/mihomo/refresh").json == dict(ok=False, results=results)

@@ -389,6 +389,11 @@ def theme_css():
     return send_from_directory(APP_DIR / "static", "theme.css")
 
 
+@app.get("/debian-side-router-icon.png")
+def favicon():
+    return send_from_directory(APP_DIR / "static", "debian-side-router-icon.png")
+
+
 @app.get("/healthz")
 def healthz():
     return jsonify(ok=True)
@@ -583,15 +588,16 @@ def proxy_refresh():
     report = UPDATE_REPORT
     previous = report.stat().st_mtime_ns if report.exists() else None
     rc, out = run(["systemctl", "start", "bypass-router-provider-update.service"], 180)
-    if rc or not report.exists() or report.stat().st_mtime_ns == previous:
+    if not report.exists() or report.stat().st_mtime_ns == previous:
         return jsonify(error="订阅更新未完成，请查看服务日志"), 502
     try:
         results = json.loads(report.read_text())["results"]
         failed = sum(not item["ok"] for item in results)
     except (ValueError, KeyError, TypeError, OSError):
         return jsonify(error="无法读取本次订阅更新结果"), 502
-    audit("mihomo.provider.refresh", not failed, {"failed": failed, "total": len(results)})
-    return jsonify(ok=not failed, results=results)
+    ok = rc == 0 and not failed
+    audit("mihomo.provider.refresh", ok, {"failed": failed, "total": len(results)})
+    return jsonify(ok=ok, results=results)
 
 
 @app.post("/api/service/<name>/<verb>")
@@ -705,7 +711,7 @@ def subscriptions_delete(sid):
 @require_auth
 def subscriptions_update(sid):
     if not require_csrf():return jsonify(error="invalid csrf token"),403
-    rc,data=registry_call(["update","--id",sid]);audit("subscription.update",rc==0,{"id":sid,"proxy_count":data.get("proxy_count")});return jsonify(data),(200 if rc==0 else 502)
+    rc,data=registry_call(["update","--id",sid],100);audit("subscription.update",rc==0,{"id":sid,"proxy_count":data.get("proxy_count")});return jsonify(data),(200 if rc==0 else 502)
 
 @app.post("/api/mihomo/subscriptions/<sid>/activate")
 @require_auth
